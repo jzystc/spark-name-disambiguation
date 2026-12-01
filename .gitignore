@@ -1,2 +1,6 @@
-src/main/resources
 /target
+*.class
+.bsp/
+.metals/
+src/main/resources/*.txt
+src/main/resources/META-INF/

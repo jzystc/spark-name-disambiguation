@@ -1,23 +1,20 @@
 package util
 
 import java.io.{File, FileOutputStream, PrintWriter}
-import com.alibaba.fastjson.JSONObject
-import network.AuthorNetwork
 import network.AuthorNetwork.{EdgeAttr, VertexAttr}
 import org.apache.spark.graphx.{Edge, EdgeRDD, Graph}
 import org.apache.spark.ml.classification.{RandomForestClassificationModel, RandomForestClassifier, _}
 import org.apache.spark.ml.clustering.KMeans
 import org.apache.spark.ml.evaluation.{BinaryClassificationEvaluator, ClusteringEvaluator, MulticlassClassificationEvaluator}
 import org.apache.spark.ml.feature._
+import org.apache.spark.ml.functions.vector_to_array
 import org.apache.spark.ml.linalg.{SparseVector, Vector}
 import org.apache.spark.ml.regression.{GeneralizedLinearRegression, GeneralizedLinearRegressionModel}
 import org.apache.spark.ml.tuning.{CrossValidator, ParamGridBuilder, TrainValidationSplit}
-import org.apache.spark.sql.functions.max
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
+import org.apache.spark.sql.functions.{col, sum, when}
 
-import scala.collection.mutable.ArrayBuffer
-import scala.io.{Source, StdIn}
-import scala.util.control.Breaks.{break, breakable}
+import scala.io.Source
 
 object TrainingUtil {
   def generateMissingFeaturePredictionTrainingData(ss: SparkSession, data: DataFrame): Unit = {
@@ -56,22 +53,10 @@ object TrainingUtil {
    * @param modelSavePath 模型保存路径
    */
   def trainWord2Vec(ss: SparkSession, textDF: DataFrame, vectorSize: Int = 100, minCount: Int = 3,
-                    windowSize: Int = 3, modelSavePath: String): Unit = {
-    val regexTokenizer = new RegexTokenizer()
-      .setInputCol("text")
-      .setOutputCol("words")
-      .setPattern("\\W")
-      .setToLowercase(true)
-
-    val words = regexTokenizer.transform(textDF).drop("text")
-
-    val word2Vec = new Word2Vec()
-      .setInputCol("words")
-      .setOutputCol("features")
-      .setVectorSize(vectorSize)
-      .setMinCount(minCount)
-      .setWindowSize(windowSize)
-
+                    windowSize: Int = 3, modelSavePath: String,
+                    removeStopWords: Boolean = TextFeaturizer.RemoveStopWordsDefault): Unit = {
+    val words = TextFeaturizer.tokenize(textDF, "text", "words", removeStopWords)
+    val word2Vec = TextFeaturizer.newWord2Vec(vectorSize, minCount, windowSize)
     val model = word2Vec.fit(words)
     val modelName = s"word2vec_$vectorSize"
     model.write.overwrite().save(modelSavePath + "/" + modelName)
@@ -97,26 +82,8 @@ object TrainingUtil {
    * @param model     word2vec模型
    * @return
    */
-  def transSentence2Vec(data: DataFrame, inputCol: String, outputCol: String, model: Word2VecModel, removeStopWords: Boolean = false): DataFrame = {
-    //val tokenizer = new Tokenizer().setInputCol(inputCol).setOutputCol("words")
-    //分词结果存储到dataframe
-    if (removeStopWords) {
-      val regexTokenizer = new RegexTokenizer().setInputCol(inputCol).setOutputCol("tokenized words")
-      val tokenizedWords = regexTokenizer.transform(data.na.fill("", Array(inputCol))).drop(inputCol)
-      val stopWordsRemover = new StopWordsRemover().setInputCol("tokenized words").setOutputCol("words")
-      val noStopWords = stopWordsRemover.transform(tokenizedWords).drop("tokenized words")
-      model.setInputCol("words").setOutputCol(outputCol)
-      val result = model.transform(noStopWords)
-      result.drop("words")
-    } else {
-      val regexTokenizer = new RegexTokenizer().setInputCol(inputCol).setOutputCol("words")
-      val tokenizedWords = regexTokenizer.transform(data.na.fill("", Array(inputCol))).drop(inputCol)
-      model.setInputCol("words").setOutputCol(outputCol)
-      val result = model.transform(tokenizedWords)
-      result.drop("words")
-    }
-
-  }
+  def transSentence2Vec(data: DataFrame, inputCol: String, outputCol: String, model: Word2VecModel, removeStopWords: Boolean = TextFeaturizer.RemoveStopWordsDefault): DataFrame =
+    TextFeaturizer.transSentence2Vec(data, inputCol, outputCol, model, removeStopWords)
 
   def getCorpus(ss: SparkSession): DataFrame = {
     val path = "d:/namedis/"
@@ -305,46 +272,36 @@ object TrainingUtil {
    * @param outputCol 输出列名
    * @return
    */
-  def fitWord2Vec(corpus: DataFrame, inputCol: String, outputCol: String, minCount: Int = 5, vecSize: Int = 100, rmStopWord: Boolean = false): DataFrame = {
-    val word2Vec = new Word2Vec()
-      .setInputCol("words")
-      .setOutputCol(outputCol)
-      .setVectorSize(vecSize)
-      .setMinCount(minCount)
-    //分词器
-    //    val tokenizer = new Tokenizer().setInputCol(inputCol).setOutputCol("words")
-    val regexTokenizer = new RegexTokenizer().setInputCol(inputCol).setOutputCol("tokenized words")
-    //分词结果存储到dataframe
-    val tokenizedWords = regexTokenizer.transform(corpus.na.fill("", Array(inputCol))).drop(inputCol)
-
-    if (rmStopWord) {
-      val stopWordsRemover = new StopWordsRemover().setInputCol("tokenized words").setOutputCol("words")
-      val noStopWords = stopWordsRemover.transform(tokenizedWords).drop("tokenized words")
-      val model = word2Vec.fit(noStopWords)
-      val result = model.transform(noStopWords)
-      result.drop("words")
-    } else {
-      val model = word2Vec.setInputCol("tokenized words").fit(tokenizedWords)
-      val result = model.transform(tokenizedWords)
-      result.drop("tokenized words")
-    }
+  def fitWord2Vec(corpus: DataFrame, inputCol: String, outputCol: String, minCount: Int = 5, vecSize: Int = 100, rmStopWord: Boolean = TextFeaturizer.RemoveStopWordsDefault): DataFrame = {
+    val words = TextFeaturizer.tokenize(corpus, inputCol, "words", rmStopWord)
+    val model = TextFeaturizer.newWord2Vec(vecSize, minCount, 5).setOutputCol(outputCol).fit(words)
+    model.transform(words).drop("words")
   }
 
-  def computePRF(ss: SparkSession, df: DataFrame): (Double, Double, Double) = {
-    df.createTempView("df")
-    val fp = ss.sql("select * from df where label!=prediction and label==0.0").count().toDouble
-
-    val tp = ss.sql("select * from df where label==prediction and label==1.0").count().toDouble
-
-    val fn = ss.sql("select * from df where label!=prediction and label==1.0").count().toDouble
-    val precision = tp / (tp + fp)
-    val recall = tp / (tp + fn)
-    val fscore = 2 * recall * precision / (recall + precision)
-    println(s"tp=$tp,fp=$fp,fn=$fn")
-    println(s"precision=$precision")
-    println(s"recall=$recall")
-    println(s"f-score=$fscore")
+  def computePRF(ss: SparkSession, df: DataFrame, logResult: Boolean = true): (Double, Double, Double) = {
+    val (tp, fp, fn, tn) = confusion(df)
+    val precision = Metrics.precision(tp, fp)
+    val recall = Metrics.recall(tp, fn)
+    val fscore = Metrics.f1(precision, recall)
+    if (logResult) {
+      println(s"tp=$tp fp=$fp fn=$fn tn=$tn")
+      println(s"precision=$precision")
+      println(s"recall=$recall")
+      println(s"f-score=$fscore")
+    }
     (precision, recall, fscore)
+  }
+
+  /** Counts every class. Negatives contribute to fp and tn; they are not filtered out. */
+  def confusion(df: DataFrame): (Long, Long, Long, Long) = {
+    val row = df.agg(
+      sum(when(col("label") === 1.0 && col("prediction") === 1.0, 1L).otherwise(0L)),
+      sum(when(col("label") === 0.0 && col("prediction") === 1.0, 1L).otherwise(0L)),
+      sum(when(col("label") === 1.0 && col("prediction") === 0.0, 1L).otherwise(0L)),
+      sum(when(col("label") === 0.0 && col("prediction") === 0.0, 1L).otherwise(0L))).head
+
+    def n(index: Int): Long = if (row.isNullAt(index)) 0L else row.getLong(index)
+    (n(0), n(1), n(2), n(3))
   }
 
   def trainRandomForest(ss: SparkSession, data: DataFrame): RandomForestClassificationModel = {
@@ -562,92 +519,69 @@ object TrainingUtil {
    * @param ss   sparksession
    * @param data 用于训练的原始数据
    */
+  /**
+   * Fit on a training slice, choose the threshold only on a held-out validation fold,
+   * then score the unfiltered test fold (positives and negatives).
+   */
   def trainLR(ss: SparkSession, data: DataFrame, maxIter: Int = 10): LogisticRegressionModel = {
-    val Array(training, test) = data.randomSplit(Array(0.8, 0.2), seed = 12345)
+    val Array(trainVal, holdout) = data.randomSplit(Array(0.8, 0.2), seed = 12345L)
+    val Array(fitData, validation) = trainVal.randomSplit(Array(0.8, 0.2), seed = 12345L)
 
     val lr = new LogisticRegression()
       .setMaxIter(maxIter)
       .setFamily("binomial")
-    //1: l2 ridge regression 0: l1 lasso regression
-    //.setElasticNetParam(1)mkdir data
+      .setLabelCol("label")
+      .setFeaturesCol("features")
 
-    // We use a ParamGridBuilder to construct a grid of parameters to search over.
-    // TrainValidationSplit will try all combinations of values and determine best model using
-    // the evaluator.
     val paramGrid = new ParamGridBuilder()
-
       .addGrid(lr.regParam, (0.01 to 0.1 by 0.01).toArray)
       .addGrid(lr.fitIntercept)
-      //.addGrid(lr.threshold,(0.3 to 0.8 by 0.1).toArray)
       .addGrid(lr.elasticNetParam, (0.0 to 1.0 by 0.1).toArray)
       .build()
 
-    // A TrainValidationSplit requires an Estimator, a set of Estimator ParamMaps, and an Evaluator.
     val trainValidationSplit = new TrainValidationSplit()
       .setEstimator(lr)
-      .setEvaluator(new BinaryClassificationEvaluator)
+      .setEvaluator(new BinaryClassificationEvaluator().setLabelCol("label"))
       .setEstimatorParamMaps(paramGrid)
-      // 80% of the data will be used for training and the remaining 20% for validation.
       .setTrainRatio(0.8)
-      // Evaluate up to 2 parameter Config in parallel
       .setParallelism(2)
 
-    // Run train validation split, and choose the best set of parameters.
-    val model = trainValidationSplit.fit(training)
-
-    //     Make predictions on test data. model is the model with combination of parameters
-    //     that performed best.
-    val result = model.transform(test)
-      .filter("label==1.0")
-      .select("features", "label", "prediction")
-    //result.show(numRows = 1000, truncate = false)
-
+    val model = trainValidationSplit.fit(fitData)
     val lrModel = model.bestModel.asInstanceOf[LogisticRegressionModel]
-
-
-    //从训练好的逻辑回归模型中提取摘要
-    import ss.implicits._
-
-    val trainingSummary = lrModel.binarySummary
-
-    // 获得每次迭代的目标函数返回值，打印每次迭代的损失
-    //    val objectiveHistory = trainingSummary.objectiveHistory
-    //    println("objectiveHistory:")
-    //    objectiveHistory.foreach(loss => println(loss))
-
-    // 求ROC曲线，打印areaUnderROC（ROC曲线下方的面积）
-    //    val roc = trainingSummary.roc
-    //    roc.show()
-    //    println(s"areaUnderROC: ${trainingSummary.areaUnderROC}")
-
-    //  设置模型阈值以最大化F-Measure
-    val fMeasure = trainingSummary.fMeasureByThreshold
-    //fMeasure.show(10)
-    val maxFMeasure = fMeasure.select(max("F-Measure")).head().getDouble(0)
-    val bestThreshold = fMeasure.where($"F-Measure" === maxFMeasure)
-      .select("threshold").head().getDouble(0)
-    //
-    //println(s"Coefficients: ${lrModel.coefficients} Intercept: ${lrModel.intercept}")
-    //println(s"bestThreshold: $bestThreshold maxFMeasure: $maxFMeasure")
-    lrModel.setThreshold(bestThreshold)
-    //    lrModel
-
-    result.createTempView("pred")
-    val fp = ss.sql("select * from pred where label!=prediction and label==0.0").count().toDouble
-
-    val tp = ss.sql("select * from pred where label==prediction and label==1.0").count().toDouble
-
-    val fn = ss.sql("select * from pred where label!=prediction and label==1.0").count().toDouble
-
-    val precision = tp / (tp + fp)
-    val recall = tp / (tp + fn)
-    val fscore = 2 * recall * precision / (recall + precision)
-    println(s"tp=$tp,fp=$fp,fn=$fn")
-    println(s"precision=$precision")
-    println(s"recall=$recall")
-    println(s"fscore=$fscore")
-    ss.catalog.dropTempView("pred")
+    val threshold = selectThreshold(lrModel, validation)
+    lrModel.setThreshold(threshold)
+    println(s"validationThreshold=$threshold")
+    val holdoutPrediction = lrModel.transform(holdout)
+    computePRF(ss, holdoutPrediction)
     lrModel
+  }
+
+  /** Pick the probability cutoff that maximizes F1 on the validation fold only. */
+  def selectThreshold(model: LogisticRegressionModel, validation: DataFrame): Double = {
+    if (validation.take(1).isEmpty) return 0.5
+    val scored = model.transform(validation).select(
+      col("label").cast("double").as("label"),
+      vector_to_array(col("probability")).getItem(1).as("positive")).persist()
+    try {
+      var bestThreshold = 0.5
+      var bestF1 = Double.NegativeInfinity
+      var step = 1
+      while (step <= 19) {
+        val threshold = step / 20.0
+        val predicted = scored.select(
+          col("label"),
+          when(col("positive") >= threshold, 1.0).otherwise(0.0).as("prediction"))
+        val (_, _, fscore) = computePRF(scored.sparkSession, predicted, logResult = false)
+        if (fscore > bestF1) {
+          bestF1 = fscore
+          bestThreshold = threshold
+        }
+        step += 1
+      }
+      bestThreshold
+    } finally {
+      scored.unpersist()
+    }
   }
 
   def trainNB(ss: SparkSession, data: DataFrame): NaiveBayesModel = {
@@ -765,25 +699,16 @@ object TrainingUtil {
   }
 
   def balance(ss: SparkSession, df: DataFrame): DataFrame = {
-    ss.sqlContext.dropTempTable("train")
-    df.createTempView("train")
-    val label0 = ss.sqlContext.sql("select * from train where label==0")
-    val label1 = ss.sqlContext.sql("select * from train where label==1")
-    val num0 = label0.count().toDouble
-    if (num0 == 0) {
-      label1
+    val negative = df.filter(col("label") === 0.0)
+    val positive = df.filter(col("label") === 1.0)
+    val numNegative = negative.count().toDouble
+    val numPositive = positive.count().toDouble
+    if (numNegative == 0) positive
+    else if (numPositive == 0) negative
+    else if (numNegative > numPositive) {
+      positive.union(negative.sample(withReplacement = false, math.min(1.0, numPositive / numNegative), 1L))
     } else {
-      val num1 = label1.count().toDouble
-
-      if (num0 > num1) {
-        val rate = num1 / num0
-        val negative = label0.sample(withReplacement = false, rate)
-        label1.union(negative)
-      } else {
-        val rate = num0 / num1
-        val positive = label1.sample(withReplacement = false, rate)
-        positive.union(label0)
-      }
+      positive.sample(withReplacement = false, math.min(1.0, numNegative / numPositive), 1L).union(negative)
     }
   }
 
@@ -851,7 +776,7 @@ object TrainingUtil {
   /**
    *
    * 3,070,855为1的样本 第0个簇有306,407个为1的样本 第1个簇有2,764,448个为1的样本
-   * 43,384,058个为0的样本 第0个簇有6,786,926个为0的样本 第1个簇有第1个簇有36,597,132‬个为0的样本
+   * 43,384,058 negative samples. Cluster 0 has 6,786,926 negatives. Cluster 1 has 36,597,132 negatives.
    * 0样本是1样本的14倍
    * 第0个簇分数偏低,第1个簇分数偏高
    * 从训练数据中取样
@@ -905,9 +830,9 @@ object TrainingUtil {
     //      k = 1
     //    }
 
-    if (sampleWay == -1) {
-      print("choose cluster: ")
-      k = StdIn.readInt()
+    if (sampleWay < 0) {
+      println("sampleWay < 0; defaulting to sampleWay=2 (both clusters)")
+      k = 2
     } else {
       k = sampleWay
     }
@@ -980,61 +905,18 @@ object TrainingUtil {
   }
 
 
-  def getPidsByName(authorRaw: JSONObject, name: String): Array[String] = {
-    val aidPids = authorRaw.getJSONObject(name)
-    val aids = authorRaw.getJSONObject(name).keySet().toArray[String](Array[String]())
-    val allPids = ArrayBuffer[String]()
-    var numAuthors = 0
-    for (aid <- aids) {
-      val pids = aidPids.getJSONArray(aid).toArray[String](Array[String]())
-      if (pids.size >= 0) {
-        allPids.appendAll(pids)
-        numAuthors += 1
-      }
-    }
-    allPids.toArray
-  }
-
   def main(args: Array[String]): Unit = {
-    val ss = SparkSession
-      .builder
-      .appName("feature regression")
-      //      .config("spark.executor.memory", "6g")
-      //      .master("local[1]") //设置运行环境为本地模式
-      .getOrCreate()
-
-    val startTime = System.currentTimeMillis //获取开始时间
-
-    val corpusPath = "hdfs://datacsu1:9000/ad/corpus.txt"
-    val corpus = loadCorpus(ss, textTxtPath = corpusPath)
-    val w2vSavePath = "hdfs://datacsu1:9000/ad/word2vec"
-    trainWord2Vec(ss, corpus, vectorSize = 100, windowSize = 3, minCount = 3, modelSavePath = w2vSavePath)
-    val word2VecModel = ss.sparkContext.broadcast(Word2VecModel.load(Config.w2vModelPath))
-
-    val pubs = ss.sparkContext.broadcast(JsonUtil.loadJson(Config.pubsJsonPath))
-    val trainJson = ss.sparkContext.broadcast(JsonUtil.loadJson(Config.trainJsonPath))
-    val venuesDF = DataPreparation.getVenueDF(ss, Config.venuesJsonPath,
-      word2VecModel.value, 240).cache()
-    val names = trainJson.value.keySet().toArray[String](Array[String]())
-    var cnt = 1
-    for (name <- names) {
-      println(cnt, name)
-      breakable {
-        if (cnt > 100) break() else cnt += 1
-        val training = AuthorNetwork.getDataForFeaturePrediction(ss,
-          DataPreparation.prepare(ss, pubs.value, getPidsByName(trainJson.value, name),
-            name, word2VecModel.value, venuesDF, 240))
-        dumpDataForFeaturePrediction2Libsvm(ss, training, s"/root/${Config.dataset}/fp", s"$name.txt")
-      }
+    if (args.length < 2) {
+      System.err.println("Usage: TrainingUtil <corpus-text-path> <word2vec-output-dir> [vectorSize]")
+      System.exit(1)
     }
-    genLibsvm(s"/root/${Config.dataset}/fp", s"/root/${Config.dataset}/fp.txt")
-    FileUtil.upload2hdfs(s"/root/${Config.dataset}/fp.txt", s"${Config.hdfsPrefix}/${Config.dataset}/fp.txt")
-    val training = ss.read.format("libsvm").option("numFeatures", "4").load(s"${Config.hdfsPrefix}/${Config.dataset}/fp.txt")
-    val model = trainRegression(ss, training)
-    model.save(s"${Config.hdfsPrefix}/${Config.dataset}/fp")
-    val endTime = System.currentTimeMillis //获取结束时间
-    System.out.println("Running Time: " + (endTime - startTime) / 1000 / 60 + "min")
-    ss.stop()
-
+    val session = SparkSession.builder().appName("Word2Vec training").getOrCreate()
+    try {
+      val vectorSize = if (args.length > 2) args(2).toInt else 100
+      val corpus = loadCorpus(session, textTxtPath = args(0))
+      trainWord2Vec(session, corpus, vectorSize = vectorSize, windowSize = 3, minCount = 3, modelSavePath = args(1))
+    } finally {
+      session.stop()
+    }
   }
 }

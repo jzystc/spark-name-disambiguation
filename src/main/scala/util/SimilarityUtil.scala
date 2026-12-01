@@ -1,118 +1,93 @@
 package util
 
-import breeze.linalg._
-import info.debatty.java.stringsimilarity.{JaroWinkler, Levenshtein, NormalizedLevenshtein}
-//import info.debatty.java.stringsimilarity.{JaroWinkler, Levenshtein, NormalizedLevenshtein}
-import org.apache.spark.ml.linalg.Vector
+import org.apache.spark.ml.linalg.{DenseVector, SparseVector, Vector, Vectors}
 
+/**
+ * Vector cosine similarity over the arrays Spark already stores.
+ * Dense and sparse values are read in place; nothing is copied into Breeze.
+ */
 object SimilarityUtil {
-  //  val minYear = 0
-  //  val maxYear = 20
-  //  val maxYearDelta: Int = maxYear - minYear
-  val maxYearDelta: Int = 20
 
-  /*定义一个全局的用于计算作者所属机构的levenstein编辑距离的类对象*/
-  //final val levenshtein = new Levenshtein()
-  def testEditDistance(): Unit = {
-    val jaroWinkler = new JaroWinkler()
-    val levenshtein = new Levenshtein()
-    val normalizedLevenshtein = new NormalizedLevenshtein()
-    val org1 = "Institute of Applied Mathematics"
-    val org2 = "Department of Electrical and Electronic Engineering, University of Hong Kong"
-    val sum = org1.length + org2.length
-    val levenDist = levenshtein.distance(org1, org2)
-    val levenDist2 = normalizedLevenshtein.distance(org1, org2)
-    val levenRatio = (sum - levenDist) / sum
-    println("jarowinkler", jaroWinkler.similarity(org1, org2))
-    println("levenshtein", levenRatio)
-    println("levenshtein normalized", 1 - levenDist2)
-  }
-
-  def jaccard(arr1: Array[String], arr2: Array[String]): Double = {
-    val set1 = arr1.toSet
-    val set2 = arr2.toSet
-    //    print(set1,set2)
-    if (set1.isEmpty || set2.isEmpty) {
+  def cosine(v1: Vector, v2: Vector): Double = {
+    if (v1 == null || v2 == null || v1.numNonzeros == 0 || v2.numNonzeros == 0 || v1.size != v2.size) {
       0.0
     } else {
-      var intersectionSize = (set1 & set2).size
-      if (intersectionSize == 0) {
-        0.0
-      } else {
-        intersectionSize -= 1
-        val unionSize = (set1.size + set2.size) - 1 - intersectionSize
-        val jaccard = 1.0 * intersectionSize / unionSize
-        jaccard
+      val n1 = norm2(v1)
+      val n2 = norm2(v2)
+      if (n1 == 0.0 || n2 == 0.0) 0.0
+      else math.max(0.0, dot(v1, v2) / (n1 * n2))
+    }
+  }
+
+  def featureVector(org: Double, coauthor: Double, text: Double, year: Double, venue: Double): Vector =
+    Vectors.dense(org, coauthor, text, year, venue)
+
+  def jaccard(left: Array[String], right: Array[String], focal: String): Double =
+    SimilarityMath.jaccard(left, right, focal)
+
+  def computeCoauthorSim(left: Array[String], right: Array[String], focal: String): Double =
+    SimilarityMath.computeCoauthorSim(left, right, focal)
+
+  def computeYearSim(year1: Int, year2: Int): Double =
+    SimilarityMath.computeYearSim(year1, year2)
+
+  private def dot(v1: Vector, v2: Vector): Double = (v1, v2) match {
+    case (left: DenseVector, right: DenseVector) =>
+      val a = left.values
+      val b = right.values
+      var i = 0
+      var sum = 0.0
+      while (i < a.length) {
+        sum += a(i) * b(i)
+        i += 1
       }
-    }
-
+      sum
+    case (left: SparseVector, right: SparseVector) =>
+      val ai = left.indices
+      val bi = right.indices
+      val av = left.values
+      val bv = right.values
+      var i = 0
+      var j = 0
+      var sum = 0.0
+      while (i < ai.length && j < bi.length) {
+        if (ai(i) == bi(j)) {
+          sum += av(i) * bv(j)
+          i += 1
+          j += 1
+        } else if (ai(i) < bi(j)) {
+          i += 1
+        } else {
+          j += 1
+        }
+      }
+      sum
+    case (left: DenseVector, right: SparseVector) =>
+      val values = left.values
+      val idx = right.indices
+      val sparse = right.values
+      var i = 0
+      var sum = 0.0
+      while (i < idx.length) {
+        sum += values(idx(i)) * sparse(i)
+        i += 1
+      }
+      sum
+    case (left: SparseVector, right: DenseVector) =>
+      dot(right, left)
   }
 
-  /**
-   * 计算向量余弦相似度
-   *
-   * @param v1 向量1
-   * @param v2 向量2
-   */
-  def cosine(v1: Vector, v2: Vector): Double = {
-    if (v1.numNonzeros == 0 || v2.numNonzeros == 0) {
-      0.0
+  private def norm2(v: Vector): Double = {
+    val values = v match {
+      case dense: DenseVector => dense.values
+      case sparse: SparseVector => sparse.values
     }
-    else {
-      val breeze1 = new DenseVector[Double](v1.toArray)
-      val breeze2 = new DenseVector[Double](v2.toArray)
-      //计算向量余弦相似度
-      val vecSim = breeze1.dot(breeze2) / (norm(breeze1) * norm(breeze2))
-      math.max(0.0, vecSim)
+    var i = 0
+    var sum = 0.0
+    while (i < values.length) {
+      sum += values(i) * values(i)
+      i += 1
     }
-  }
-
-  def computeCoauthorSim(names1: Array[String], names2: Array[String]): Double = {
-    //两个set中相同的合作者名字个数
-    val unionSet = names1.toSet & names2.toSet
-    //遍历交集,累加每条link边的分数乘以系数后的增益分数
-    if (unionSet.nonEmpty) {
-      val coauthorSim = Math.min(1.0, 0.3 * (unionSet.size - 1))
-      coauthorSim
-    }
-    else {
-      0.0
-    }
-  }
-
-  /**
-   * 计算文章出版年份层次相似度
-   *
-   * @param year1 paper1的出版年份
-   * @param year2 paper2的出版年份
-   * @return 文章出版年份差值对文章相似分数的缩放系数
-   */
-  def computeYearSim(year1: Integer, year2: Integer): Double = {
-
-    val delta = (year1 - year2).abs.toDouble
-    //e^（-|layer1-layer2|/10)
-    Math.exp(-delta / 10.0)
-    //1.0
-  }
-
-  /**
-   * differnce of publication year of two citations with normalization
-   *
-   * @param year1
-   * @param year2
-   * @return
-   */
-  def yearDifference(year1: Int, year2: Int): Double = {
-    (year1 - year2).abs.toDouble / maxYearDelta
-  }
-
-  def main(args: Array[String]): Unit = {
-    //    val r=jaccard(Array("nanjing","university"),Array("beijing","university"))
-    //    val org1 = "Department of Internal Medicine, Aoto Hospital, Jikei University School of Medicine, Tokyo, Japan"
-    //    val org2 = "jikei university school of medicine"
-    //    val sim = jaccard(StringUtil.cleanOrg(org1).split(" "), StringUtil.cleanOrg(org2).split(" "))
-    //    println(sim)
-    println(1 / 2)
-    println(1.0 * 1 / 2)
+    math.sqrt(sum)
   }
 }

@@ -1,70 +1,88 @@
 package util
 
-import java.io._
+import java.io.InputStream
 
-import com.alibaba.fastjson.{JSON, JSONArray, JSONObject}
-import org.slf4j.LoggerFactory
+import com.fasterxml.jackson.core.{JsonFactory, JsonParser, JsonToken}
+import com.fasterxml.jackson.databind.node.ObjectNode
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 
+/**
+ * Streaming JSON readers. Callers own the input stream and close it.
+ * The parser does not buffer the whole document into a single byte array.
+ */
 object JsonUtil {
+  private val mapper = new ObjectMapper()
+  mapper.getFactory.configure(JsonParser.Feature.AUTO_CLOSE_SOURCE, false)
 
-  class Tuple2(a: Long, b: Long) {
-    var x: Long = a
-    var y: Long = b
-  }
-
-  private val LOGGER = LoggerFactory.getLogger(classOf[Nothing])
-
-  def loadJsonArray(filePath: String): JSONArray = {
-    val file = new File(filePath)
-    val bytes = new Array[Byte](file.length().toInt)
-    val fileInputStream = new FileInputStream(filePath)
-    val ret = fileInputStream.read(bytes)
-    val content = new String(bytes, 0, ret)
-    val jsonArray = JSON.parseArray(content)
-    jsonArray
-  }
-
-  def loadJson(filePath: String): JSONObject = {
-    val file = new File(filePath)
-    val bytes = new Array[Byte](file.length().toInt)
-    val fileInputStream = new FileInputStream(filePath)
-    val ret = fileInputStream.read(bytes)
-    val content = new String(bytes, 0, ret)
-    val jsonObject = JSON.parseObject(content)
-    jsonObject
-  }
-
-  // 将class对象保存到本地json文件中
-  def saveJson(json: JSONObject, filePath: String): Unit = {
-
-    val jsonString = json.toString()
-    //    LOGGER.info(jsonString)
-
-    val file = new File(filePath)
-    //如果文件不存在则新建
-    if (!file.exists) try file.createNewFile()
-    catch {
-      case e: IOException =>
-        LOGGER.error(e.getMessage)
-    }
-    val writer = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(file, false), "UTF-8"))
-    //如果多次执行同一个流程，会导致json文件内容不断追加，在写入之前清空文件
+  def readPublicationLines(in: InputStream): Vector[String] = {
+    val parser = mapper.getFactory.createParser(in)
     try {
-      writer.write("")
-      writer.write(jsonString)
-    } catch {
-      case e: IOException =>
-        LOGGER.error(e.getMessage)
-    } finally {
-      try {
-        if (writer != null) {
-          writer.close()
-        }
-      } catch {
-        case e: IOException =>
-          LOGGER.error(e.getMessage)
+      val first = parser.nextToken()
+      if (first != JsonToken.START_OBJECT) {
+        throw new IllegalArgumentException("publication file must be a JSON object keyed by paper id")
       }
+      val out = Vector.newBuilder[String]
+      while (parser.nextToken() == JsonToken.FIELD_NAME) {
+        val id = parser.getCurrentName
+        parser.nextToken()
+        val node: JsonNode = mapper.readTree(parser)
+        if (node != null && node.isObject) {
+          val obj = node.asInstanceOf[ObjectNode]
+          if (!obj.hasNonNull("paperId")) obj.put("paperId", id)
+          out += mapper.writeValueAsString(obj)
+        }
+      }
+      out.result()
+    } finally {
+      parser.close()
     }
-
   }
+
+  def readAssignmentLines(in: InputStream): Vector[String] = {
+    val parser = mapper.getFactory.createParser(in)
+    try {
+      val first = parser.nextToken()
+      if (first != JsonToken.START_OBJECT) {
+        throw new IllegalArgumentException("assignment file must be a JSON object keyed by author name")
+      }
+      val out = Vector.newBuilder[String]
+      while (parser.nextToken() == JsonToken.FIELD_NAME) {
+        val name = parser.getCurrentName
+        val valueToken = parser.nextToken()
+        if (valueToken == JsonToken.START_OBJECT) {
+          while (parser.nextToken() == JsonToken.FIELD_NAME) {
+            val authorId = parser.getCurrentName
+            val arrayToken = parser.nextToken()
+            if (arrayToken == JsonToken.START_ARRAY) {
+              while (parser.nextToken() != JsonToken.END_ARRAY) {
+                val paperId = parser.getValueAsString
+                if (paperId != null && paperId.nonEmpty) {
+                  val node = mapper.createObjectNode()
+                  node.put("name", name)
+                  node.put("authorId", authorId)
+                  node.put("paperId", paperId)
+                  out += mapper.writeValueAsString(node)
+                }
+              }
+            } else {
+              parser.skipChildren()
+            }
+          }
+        } else {
+          parser.skipChildren()
+        }
+      }
+      out.result()
+    } finally {
+      parser.close()
+    }
+  }
+
+  def readTree(in: InputStream): JsonNode = {
+    val parser = mapper.getFactory.createParser(in)
+    try mapper.readTree(parser)
+    finally parser.close()
+  }
+
+  def writeString(node: JsonNode): String = mapper.writeValueAsString(node)
 }

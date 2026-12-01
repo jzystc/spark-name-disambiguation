@@ -1,55 +1,124 @@
 # Name Disambiguation
-This is a implementation of name disambiguation in citation databases based on Spark.
-- Background
-    
-    In large-scale citation networks, there are many papers contains authors with same names. These names usually correspond to different people.
-The name disambiguation task is to divide these papers into different clusters where papers in the same cluster belong to the same person and papers in the different clusters belong to different people.
+
+Supervised author-name disambiguation on Spark 3. Papers that share a name become vertices. A logistic regression scores candidate pairs, and connected components of the positive edges are the predicted people.
+
 ## Algorithm
-1. Build a graph where nodes represent papers and edges represent two nodes contain the same author name.
-2. Extract raw features from papers. Features include title, abstract, author names, organizations, venue, publication year.
-3. Transfer the title, abstract, organizations into vectors by Word2Vec
-4. Train the logistic regression model
-5. Classify edges. class 1 means two papers belong to the same author, class 0 means they belong to different authors
-6. Generate connected components from the graph according to the class of edges.
+
+1. Block papers by author name.
+2. Encode title, abstract, organization, and venue with one Word2Vec model.
+3. For a name with at most `--max-clique` papers (default 400), compare every unordered pair. Larger blocks use Bucketed Random Projection LSH on the organization and text vectors, so each paper is compared with a bounded neighborhood instead of a full clique.
+4. Score each pair with org cosine, coauthor Jaccard, text cosine, year similarity `exp(-|y1-y2|/10)`, and venue cosine.
+5. Train a logistic regression. The decision threshold is chosen on a validation fold. Reported precision and recall use the unfiltered holdout, including negative pairs.
+6. Keep edges at or above `--threshold` and run connected components on that positive subgraph only.
+
 ## Requirements
-* Scala: 2.11.12 with jdk11 or 2.11.8 with jdk8
-* Spark: 2.4.0 (2.3.x may be also compatible)
-> Spark version needs to be compatible with Scala version. e.g., Spark 2.4.0 built with Scala 2.11.12
 
-[comment]: <> (* mysql: 5.7)
-## File Structure
-* `network.AuthorNetwork`: implementation of building author network according the dataset 
-* `util.DataPreparation`: implementation of loading data from the database and generating dataframe parquet files 
-* `util.AnalysisTool`: implementation of evaluating the discrimination result of the method. 
-* `util.Similarity`: implementation of computing text, org, coauthor and layer similarity between two nodes. 
-* `NameDisambiguation`: main entry of the program
+* Java 11 or 17 (the code targets JVM 8 bytecode)
+* Scala 2.12
+* Spark 3.5.x built for Scala 2.12
+* Hadoop 3.3.x on the cluster
 
-## How to run for 100 test names
+Spark and Hadoop are `provided`. `mvn package` writes a jar you submit to an existing Spark 3.5 cluster. The application does not set a master; `spark-submit --master` does.
 
-[comment]: <> (1. run the `test.sql` in the project directory.)
-1. run the `NameDisambiguation.scala`,make sure the line with `analyze()` is uncommanded.
+## Build
 
-## How to run for a specified name
-1. command the line with `analyze()`
-1. uncommand the line with `analyzeByName(name)` 
-1. change the value of `name` to the name you want to estimate.
-  
-## Use spark-submit to run on clusters
-1. build `*.jar` first
-2. upload the jar to the driver node
-3. run the command in the `spark-submit.txt`, you can modify the command to adapt to your cluter
+```bash
+mvn test package
 ```
-spark-submit --executor-cores 2 \
-    --total-executor-cores 180 \
-    --executor-memory 4G \
-    --driver-memory 100G \
-    --conf spark.default.parallelism=300 \
-    --master ```spark://DriverNodeIp:17077 \
-    --class entity.AuthorNetwork /path/to/jar/filename.jar \
-    0.6 0.5 0.35 \
+
+The packaged jar is `target/spark-name-disambiguation-1.0.jar`.
+
+## Input
+
+Publications, assignments, and venues can be JSON Lines, a JSON array, or (for publications and assignments) one JSON object.
+
+Publications, one object per line:
+
+```json
+{"paperId":"1","title":"...","abstract":"...","year":2020,"venue":"KDD","authors":[{"name":"hongbin_liang","org":"csu"}]}
 ```
+
+A single object keyed by paper id is also accepted. Papers missing a title, year, venue, or the focal author's organization are skipped. A venue string that is not in the venue table is kept and given a zero vector.
+
+Assignments, either flat rows or a name map:
+
+```json
+{"name":"hongbin_liang","authorId":"a1","paperId":"1"}
+```
+
+```json
+{"hongbin_liang":{"a1":["1","2"]}}
+```
+
+Venues:
+
+```json
+{"venue":"KDD","text":"knowledge discovery and data mining"}
+```
+
+JSON Lines scale across the cluster. A single multi-gigabyte JSON object is parsed as one file.
+
+## Train a Word2Vec model
+
+```bash
+spark-submit --master spark://driver:7077 \
+  --class util.TrainingUtil \
+  target/spark-name-disambiguation-1.0.jar \
+  hdfs://namenode:9000/corpus.txt \
+  hdfs://namenode:9000/word2vec \
+  100
+```
+
+The corpus is a text file with one document per line. The saved model directory is then passed as `--w2v`.
+
+## Run disambiguation
+
+```bash
+spark-submit --master spark://driver:7077 \
+  --executor-cores 2 \
+  --executor-memory 4G \
+  --driver-memory 8G \
+  --conf spark.default.parallelism=300 \
+  --class NameDisambiguation \
+  target/spark-name-disambiguation-1.0.jar \
+  --mode all \
+  --pubs hdfs://namenode:9000/kdd/pubs.json \
+  --train hdfs://namenode:9000/kdd/name_train.json \
+  --test hdfs://namenode:9000/kdd/name_test.json \
+  --venues hdfs://namenode:9000/kdd/venues.json \
+  --w2v hdfs://namenode:9000/word2vec/word2vec_100 \
+  --model hdfs://namenode:9000/kdd/lr \
+  --output hdfs://namenode:9000/kdd/result \
+  --checkpoint hdfs://namenode:9000/kdd/checkpoint \
+  --partitions 300 \
+  --threshold 0.5 \
+  --max-clique 400 \
+  --lsh-distance 2.0
+```
+
+`--mode train` only fits the classifier. `--mode disambiguate` loads `--model` and writes results. `--mode all` does both. There is no interactive prompt.
+
+`--partitions` is the shuffle, vertex, and pair-generation partition count. Do not pass a master in the arguments.
+
+Output:
+
+* `output/vertices` parquet: `vid`, `name`, `paperId`, `authorId`
+* `output/edges` parquet: pair ids, `prediction`, `positiveProbability`
+* `output/clusters` parquet: `vid`, `name`, `paperId`, `authorId`, `component`
+
+When author ids are present, the driver logs a pairwise F1 computed from the cluster contingency table.
+
+## File structure
+
+* `NameDisambiguation`: argument parsing and the train / disambiguate stages
+* `util.DataPreparation`: JSON loading, vertex construction, candidate pairs
+* `util.TrainingUtil`: shared tokenizer, logistic regression, optional Word2Vec training
+* `util.SimilarityUtil` and `util.SimilarityMath`: cosine, Jaccard, year similarity
+* `network.AuthorNetwork`: positive-edge connected components and Parquet graph I/O
+* `util.AnalysisUtil`: pairwise F1 and per-name cluster JSON
+
 ## Reference
-If you found this repo useful, please cite the paper.
+
 ```
 @article{chen2021supervised,
   title={A supervised and distributed framework for cold-start author disambiguation in large-scale publications},
