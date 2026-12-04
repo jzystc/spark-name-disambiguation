@@ -1,331 +1,383 @@
 package util
 
-import com.alibaba.fastjson
-import com.alibaba.fastjson.JSONObject
-import network.AuthorNetwork
-import network.AuthorNetwork.{EdgeAttr, VertexAttr}
-import org.apache.spark.graphx.{Edge, Graph, VertexId}
-import org.apache.spark.ml.feature.Word2VecModel
-import org.apache.spark.ml.linalg.{DenseVector, Vector}
+import org.apache.spark.graphx.Edge
+import org.apache.spark.ml.feature.{BucketedRandomProjectionLSH, Word2VecModel}
+import org.apache.spark.ml.linalg.{SQLDataTypes, Vector, Vectors}
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.types._
+import org.apache.spark.sql.{DataFrame, Row, SparkSession}
+import org.apache.spark.sql.{functions => F}
+import org.slf4j.LoggerFactory
 
-import scala.Array.range
 import scala.collection.mutable.ArrayBuffer
-import scala.util.control.Breaks.{break, breakable}
 
 /**
- * 数据准备
+ * Builds vertex and candidate-pair tables for every name in one Spark job.
+ * Small name blocks become a distributed self-join. Larger blocks use LSH on
+ * the org and text vectors so each paper is compared with a bounded neighborhood.
  */
 object DataPreparation {
+  private val log = LoggerFactory.getLogger(getClass)
+  private val authorSchema = ArrayType(StructType(Seq(
+    StructField("name", StringType, nullable = true),
+    StructField("org", StringType, nullable = true))))
 
-  /**
-   * 从json文件中生成构建网络需要的parquet文件
-   *
-   * @param ss    SparkSession
-   * @param pubs  json路径
-   * @param model word2vec模型,用于转化字符串为词向量
-   * @return Graph 返回文献网络对象
-   */
-  def prepare(ss: SparkSession, pubs: JSONObject, pids: Array[String], name: String, model: Word2VecModel,
-              venuesDF: DataFrame, numPartitions: Int): Graph[VertexAttr, EdgeAttr] = {
-    val vertexArray = new ArrayBuffer[(Long, String, String, String, String, Array[String], Int, String, String)]()
-    //节点从1开始编号
-    var vertexId = 1L
-    //    遍历json中的每篇文章
-    //    var cnt = 0
-    for (paperId <- pids) {
-      breakable {
-        val paperJsonObj = pubs.getJSONObject(paperId)
-        var text = paperJsonObj.getString("title")
-        if (paperJsonObj.get("abstract") != null) {
-          text = text + ". " + paperJsonObj.getString("abstract")
-        }
-        val year = paperJsonObj.getInteger("year").asInstanceOf[Int]
-        val venue = paperJsonObj.getString("venue").trim
-        val authorsJsonArr: fastjson.JSONArray = paperJsonObj.getJSONArray("authors")
-        val coauthors = ArrayBuffer[String]()
-        val iterator = authorsJsonArr.iterator
-        var org = ""
-        while (iterator.hasNext) {
-          val author = iterator.next.asInstanceOf[fastjson.JSONObject]
-          //          val authorName = author.getString("name").split('_').sorted.mkString("_")
-          val authorName = author.getString("name")
-          if (authorName != "") {
-            coauthors.append(authorName)
-            if (name.equals(authorName)) {
-              org = author.getString("org")
-            }
-          }
-          //          val sortedName = name.split('_').sorted.mkString("_")
+  private val featureSchema = StructType(Seq(
+    StructField("srcVid", LongType, nullable = false),
+    StructField("dstVid", LongType, nullable = false),
+    StructField("name", StringType, nullable = true),
+    StructField("label", DoubleType, nullable = false),
+    StructField("features", SQLDataTypes.VectorType, nullable = true)))
 
-        }
-        val vertex = (vertexId, paperId, "", name, org, coauthors.toArray, year, text, venue)
-        vertexArray.append(vertex)
-        vertexId += 1
+  def generateEdges(ss: SparkSession, numVertices: Int, numPartitions: Int): RDD[Edge[GraphTypes.EdgeAttr]] = {
+    val empty: GraphTypes.EdgeAttr = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    val slices = math.max(1, math.min(math.max(numPartitions, 1), math.max(numVertices, 1)))
+    ss.sparkContext.range(1L, numVertices.toLong + 1L, 1L, slices).flatMap { src =>
+      Pairing.pairsFrom(src, numVertices).map { case (srcId, dstId) =>
+        Edge(srcId, dstId, empty)
       }
     }
-    val edgeRDD = generateEdges(ss, pids.length)
-    //    val edgeRDD=ss.parallelize(edgeArray)
-    var vertexDF = ss.createDataFrame(vertexArray).toDF("id", "paperId", "authorId", "name", "org",
-      "coauthors", "year", "text", "venue")
-    // vertexDF.repartition(numPartitions)
-    //vertexDF中的org转换成向量
-    vertexDF = TrainingUtil.transSentence2Vec(vertexDF, "org", "orgVec", model)
-    //paperDF中的text转换成向量
-    vertexDF = TrainingUtil.transSentence2Vec(vertexDF, "text", "textVec", model)
-    // venuesDF.repartition(numPartitions)
-    vertexDF = vertexDF.join(venuesDF,
-      //条件1 作者名相同
-      vertexDF("venue") === venuesDF("venue"), "left")
-      //删除重复列
-      .drop("venue")
-    val vertexRDD = vertexDF2RDD(ss, vertexDF)
-    Graph(vertexRDD, edgeRDD)
+  }
+
+  def loadPublications(ss: SparkSession, path: String, numPartitions: Int): DataFrame =
+    normalizePublications(JsonSource.publications(ss, path, numPartitions))
+      .repartition(numPartitions, F.col("paperId"))
+
+  def loadAssignments(ss: SparkSession, path: String, numPartitions: Int): DataFrame =
+    normalizeAssignments(JsonSource.assignments(ss, path, numPartitions))
+      .repartition(numPartitions, F.col("name"))
+
+  def venueVectors(
+      ss: SparkSession,
+      path: String,
+      model: Word2VecModel,
+      numPartitions: Int,
+      vectorSize: Int): DataFrame = {
+    val lines = JsonSource.sparkJson(ss, path)
+    val venue = coalesceExisting(lines, Seq("venue"), StringType)
+    val text = coalesceExisting(lines, Seq("text", "venue"), StringType)
+    val base = lines.select(F.trim(venue).as("venue"), text.as("text"))
+      .filter(F.col("venue").isNotNull && F.length(F.col("venue")) > 0)
+      .dropDuplicates("venue")
+      .repartition(math.max(1, math.min(numPartitions, 64)))
+    val encoded = TextFeaturizer.transSentence2Vec(base, "text", "venueVec", model)
+    val zero = zeroUdf(vectorSize)
+    encoded
+      .withColumn("venueVec", F.when(F.col("venueVec").isNull, zero()).otherwise(F.col("venueVec")))
+      .select("venue", "venueVec")
   }
 
   /**
-   * @param numVertices number of vertices
-   * @return edgeRDD
+   * One vertex per (name, paper) after the shared venue join.
+   * Unknown venues keep the row and receive a zero vector. Vertex ids are
+   * reassigned after that join, so later edges cannot point at a dropped id.
    */
-  def generateEdges(ss: SparkSession, numVertices: Int): RDD[Edge[EdgeAttr]] = {
-    val edgeArray = ArrayBuffer[Edge[EdgeAttr]]()
-    val vids = range(1, numVertices + 1, 1)
-    for (i <- (0 until numVertices - 2)) {
-      for (j <- (i + 1 until numVertices - 1)) {
-        edgeArray.append(Edge(vids(i).toLong, vids(j).toLong, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)))
-      }
+  def buildVertices(
+      ss: SparkSession,
+      publications: DataFrame,
+      assignments: DataFrame,
+      venues: DataFrame,
+      model: Word2VecModel,
+      numPartitions: Int,
+      vectorSize: Int): DataFrame = {
+    val usable = F.udf { (title: String, year: Integer, venue: String, org: String) =>
+      PaperFilter.usable(title, year, venue, org)
     }
-    val edgeRDD = ss.sparkContext.makeRDD(edgeArray)
-    edgeRDD
-  }
+    val joined = publications.join(assignments, Seq("paperId"), "inner")
+    val extracted = joined.select(
+      F.col("paperId"),
+      F.col("authorId"),
+      F.col("name"),
+      F.trim(F.col("title")).as("title"),
+      F.coalesce(F.col("abstract"), F.lit("")).as("abstract"),
+      F.col("year").cast("int").as("year"),
+      F.trim(F.col("venue")).as("venue"),
+      F.element_at(
+        F.filter(F.coalesce(F.col("authors"), emptyAuthors()), (author: org.apache.spark.sql.Column) =>
+          author.getField("name") === F.col("name")),
+        1).getField("org").as("org"),
+      F.transform(
+        F.coalesce(F.col("authors"), emptyAuthors()),
+        (author: org.apache.spark.sql.Column) => author.getField("name")).as("coauthors"))
+      .filter(usable(F.col("title"), F.col("year"), F.col("venue"), F.col("org")))
+      .dropDuplicates("name", "paperId")
+      .withColumn("text", F.concat_ws(" ", F.col("title"), F.col("abstract")))
 
-  def generateVertices(name: String, authorId: String, paperIds: Array[String], pubs: JSONObject): Unit = {
+    val withOrg = TextFeaturizer.transSentence2Vec(extracted, "org", "orgVec", model)
+    val withText = TextFeaturizer.transSentence2Vec(withOrg, "text", "textVec", model)
+    val venueTable = venues.select(F.trim(F.col("venue")).as("venue"), F.col("venueVec")).dropDuplicates("venue")
+    val zero = zeroUdf(vectorSize)
+    val withVenue = withText
+      .join(venueTable, Seq("venue"), "left")
+      .withColumn("venueVec", F.when(F.col("venueVec").isNull, zero()).otherwise(F.col("venueVec")))
+      .withColumn("orgVec", F.when(F.col("orgVec").isNull, zero()).otherwise(F.col("orgVec")))
+      .withColumn("textVec", F.when(F.col("textVec").isNull, zero()).otherwise(F.col("textVec")))
+      .select("paperId", "authorId", "name", "orgVec", "coauthors", "year", "textVec", "venueVec")
 
-  }
-
-  def prepareForTraining(ss: SparkSession, pubs: JSONObject, aidPids: JSONObject, name: String, model: Word2VecModel,
-                         venuesDF: DataFrame, numPartitions: Int): Graph[VertexAttr, EdgeAttr] = {
-    val vertexArray = new ArrayBuffer[(Long, String, String, String, String, Array[String], Int, String, String)]()
-    //节点从1开始编号
-    var vertexId = 1L
-    //    遍历json中的每篇文章
-    //    var cnt = 0
-    val aids = aidPids.keySet().toArray[String](Array[String]())
-    //    val listType = new TypeReference[Array[String]]() {}
-    var numPapers = 0
-    var cntSkip = 0
-    var nSkipVenue = 0
-    var nSkipOrg = 0
-    var nSkipAuthor = 0
-    for (aid <- aids) {
-      //      println(aid)
-      val pids = aidPids.getJSONArray(aid).toArray[String](Array[String]())
-      //      val pids = aidPids.getJSONArray(aid).
-      numPapers += pids.length
-      //      println(aid, pids.length)
-      for (paperId <- pids) {
-        //        print(paperId)
-        breakable {
-          val paperJsonObj = pubs.getJSONObject(paperId)
-          val title = paperJsonObj.getString("title")
-          val paperAbstract = paperJsonObj.getString("abstract")
-          val text = title + " " + paperAbstract
-          val year = paperJsonObj.getInteger("year").asInstanceOf[Int]
-          val venue = paperJsonObj.getString("venue").trim
-          //skip paper without venue
-          if ("".equals(venue)) {
-            //            println("skip: venue is null")
-            //            cntSkip += 1
-            nSkipVenue += 1
-            break()
-          }
-          val authorsJsonArr = paperJsonObj.getJSONArray("authors")
-          //skip paper with only 1 author
-          if (authorsJsonArr.size() <= 1) {
-            //            println("skip: no author/only 1 author")
-            //            cntSkip += 1
-            nSkipAuthor += 1
-            break()
-          }
-          val coauthors = ArrayBuffer[String]()
-          val iterator = authorsJsonArr.iterator
-          var org = ""
-          while (iterator.hasNext) {
-            val author = iterator.next.asInstanceOf[fastjson.JSONObject]
-            //            val authorName = author.getString("name").toLowerCase.replace(".", "")
-            //              .replace("-", "").replace(" ", "_")
-            //            val authorName = author.getString("name").split('_').sorted.mkString("_")
-            val authorName = author.getString("name")
-            if (authorName != "") {
-              coauthors.append(authorName)
-              //              val sortedName = name.split('_').sorted.mkString("_")
-              //              if (sortedName.equals(authorName.split('_').sorted.mkString("_"))) {
-              //                //skip paper without author's affiliation
-              //                              org = author.getString("org")
-              //                              if ("".equals(org)) {
-              //                                println("skip: org is null")
-              //                                cntSkip += 1
-              //                                break()
-              //                              }
-              //                            }
-              if (name.equals(authorName)) {
-                org = author.getString("org")
-                if ("".equals(org)) {
-                  //                  println("skip: org is null")
-                  //                  cntSkip += 1
-                  nSkipOrg += 1
-                  break()
-                }
-              }
-            }
-          }
-
-          val vertex = (vertexId, paperId, aid, name, org, coauthors.toArray, year, text, venue)
-          //                println(vertex._5)
-          vertexArray.append(vertex)
-          vertexId += 1
-        }
-      }
-    }
-    println(s"skip $nSkipOrg: org is null")
-    println(s"skip $nSkipAuthor: no author/only 1 author ")
-    println(s"skip $nSkipVenue: venue is null")
-    cntSkip = nSkipAuthor + nSkipOrg + nSkipVenue
-    println(s"n_papers: $numPapers\t skip: $cntSkip")
-    var vertexDF = ss.createDataFrame(vertexArray).toDF("id", "paperId", "authorId", "name", "org",
-      "coauthors", "year", "text", "venue").repartition(numPartitions)
-    //vertexDF中的org转换成向量
-    vertexDF = TrainingUtil.transSentence2Vec(vertexDF, "org", "orgVec", model)
-    //paperDF中的text转换成向量
-    vertexDF = TrainingUtil.transSentence2Vec(vertexDF, "text", "textVec", model)
-    vertexDF = vertexDF.join(venuesDF,
-      //条件1 作者名相同
-      vertexDF("venue") === venuesDF("venue"), "inner")
-      //删除重复列
-      .drop("venue")
-    //    vertexDF.show(500)
-    val vertexRDD = vertexDF2RDD(ss, vertexDF)
-    //    vertexRDD.foreach(v => println(v._2._4 == null, v._2._6 == null, v._2._7 == null, v._2._8 == null))
-    val edgeRDD = generateEdges(ss, numPapers - cntSkip).repartition(numPartitions)
-    Graph(vertexRDD, edgeRDD)
+    val prepared = withVenue.persist()
+    val indexed = verticesFromRdd(ss, vertexDF2RDD(ss, prepared, numPartitions, vectorSize), numPartitions)
+    val cached = indexed.persist()
+    val count = cached.count()
+    prepared.unpersist()
+    log.info(s"vertices after venue join and renumber: $count")
+    cached
   }
 
   /**
-   * 将vertexDataFrame转换成rdd
-   *
-   * @param ss
-   * @param vertexDF
-   * @return
+   * Repartitions with the job's partition count, replaces a null vector with zeros,
+   * and renumbers vertex ids so they match the rows that survived the venue join.
    */
-  def vertexDF2RDD(ss: SparkSession, vertexDF: DataFrame, numPartitions: Int = 210): RDD[(VertexId, VertexAttr)] = {
-    //    vertexDF.show(1)
-    //   VertexAttr = (Name, AuthorId, OrgVec, PaperId, Year, TextVec, VenueVec)
-    val vertexRDD = vertexDF.select("id", "paperId", "authorId", "name", "orgVec", "coauthors",
-      "year", "textVec", "venueVec").rdd.repartition(numPartitions).map(x =>
-      (
-        //vertexId
-        x(0) match {
-          case i: Int => i.asInstanceOf[Int].toLong
-          case j: Long => j.asInstanceOf[Long]
-        },
-        (
-          //paperId
-          x(1).asInstanceOf[String], {
-          //authorId
-          if (x(2) != null)
-            x(2).asInstanceOf[String]
-          else
-            ""
-        },
-          //authorName
-          x(3).asInstanceOf[String],
-          //org
-          x(4).asInstanceOf[Vector],
-          x(5).asInstanceOf[Seq[String]].toArray,
-          //发表年份
-          x(6) match {
-            case i: Long => i.asInstanceOf[Long].toInt
-            case j: Int => j.asInstanceOf[Int]
-          },
-          //标题与摘要的向量
-          x(7) match {
-            case i: Seq[Double] => new DenseVector(i.asInstanceOf[Seq[Double]].toArray)
-            case j: Vector => j.asInstanceOf[Vector]
-          },
-          //会议/期刊名对应的向量
-          x(8) match {
-            case i: Seq[Double] => new DenseVector(i.asInstanceOf[Seq[Double]].toArray)
-            case j: Vector => j.asInstanceOf[Vector]
+  def vertexDF2RDD(
+      ss: SparkSession,
+      vertexDF: DataFrame,
+      numPartitions: Int,
+      vectorSize: Int): RDD[(org.apache.spark.graphx.VertexId, GraphTypes.VertexAttr)] = {
+    val repartitioned = vertexDF.repartition(numPartitions, F.col("name"))
+    repartitioned.rdd.map { row =>
+      val paperId = stringOf(row, "paperId")
+      val authorId = stringOf(row, "authorId")
+      val name = stringOf(row, "name")
+      val orgVec = vectorOf(row, "orgVec", vectorSize)
+      val coauthors = stringsOf(row, "coauthors")
+      val year = intOf(row, "year")
+      val textVec = vectorOf(row, "textVec", vectorSize)
+      val venueVec = vectorOf(row, "venueVec", vectorSize)
+      (paperId, authorId, name, orgVec, coauthors, year, textVec, venueVec)
+    }.zipWithIndex.map { case (attr, index) =>
+      (index + 1L, attr)
+    }
+  }
+
+  def pairFeatures(
+      ss: SparkSession,
+      vertices: DataFrame,
+      numPartitions: Int,
+      maxCliqueSize: Int,
+      lshDistance: Double,
+      lshHashTables: Int,
+      lshBucketLength: Double,
+      vectorSize: Int): DataFrame = {
+    val sizes = vertices.groupBy("name").agg(F.count(F.lit(1)).as("blockSize"))
+    val sized = vertices.join(sizes, Seq("name"), "inner")
+    val small = sized.filter(F.col("blockSize") <= maxCliqueSize).drop("blockSize")
+    val large = sized.filter(F.col("blockSize") > maxCliqueSize).drop("blockSize")
+    val smallPairs = projectSides(
+      alias(small, "l_").join(
+        alias(small, "r_"),
+        F.col("l_name") === F.col("r_name") && F.col("l_vid") < F.col("r_vid")),
+      "l_",
+      "r_")
+    val largeExists = large.limit(1).count() > 0
+    val pairs = if (!largeExists) {
+      smallPairs
+    } else {
+      val fromText = lshPairs(large, "textVec", lshDistance, lshHashTables, lshBucketLength)
+      val fromOrg = lshPairs(large, "orgVec", lshDistance, lshHashTables, lshBucketLength)
+      smallPairs.unionByName(fromText.unionByName(fromOrg))
+    }
+    val unique = pairs.dropDuplicates("srcVid", "dstVid").repartition(numPartitions)
+    val rows = unique.rdd.map(row => featureRow(row, vectorSize))
+    ss.createDataFrame(rows, featureSchema)
+  }
+
+  private def lshPairs(
+      vertices: DataFrame,
+      vectorCol: String,
+      distance: Double,
+      tables: Int,
+      bucketLength: Double): DataFrame = {
+    val nonzero = F.udf((vector: Vector) => vector != null && vector.numNonzeros > 0)
+    val usable = vertices.filter(nonzero(F.col(vectorCol)))
+    if (usable.limit(1).count() == 0) {
+      emptyPairFrame(vertices.sparkSession)
+    } else {
+      val model = new BucketedRandomProjectionLSH()
+        .setInputCol(vectorCol)
+        .setOutputCol(vectorCol + "_hashes")
+        .setNumHashTables(tables)
+        .setBucketLength(bucketLength)
+        .fit(usable)
+      val joined: DataFrame = model.approxSimilarityJoin(usable, usable, distance, "dist")
+        .filter(F.col("datasetA.name") === F.col("datasetB.name") && F.col("datasetA.vid") < F.col("datasetB.vid"))
+        .toDF()
+      projectNested(joined)
+    }
+  }
+
+  private def emptyPairFrame(ss: SparkSession): DataFrame = {
+    ss.createDataFrame(ss.sparkContext.emptyRDD[Row], pairSchema)
+  }
+
+  private val pairSchema = StructType(Seq(
+    StructField("srcVid", LongType, nullable = false),
+    StructField("dstVid", LongType, nullable = false),
+    StructField("name", StringType, nullable = true),
+    StructField("srcAuthor", StringType, nullable = true),
+    StructField("dstAuthor", StringType, nullable = true),
+    StructField("srcOrg", SQLDataTypes.VectorType, nullable = true),
+    StructField("dstOrg", SQLDataTypes.VectorType, nullable = true),
+    StructField("srcCoauthors", ArrayType(StringType), nullable = true),
+    StructField("dstCoauthors", ArrayType(StringType), nullable = true),
+    StructField("srcYear", IntegerType, nullable = true),
+    StructField("dstYear", IntegerType, nullable = true),
+    StructField("srcText", SQLDataTypes.VectorType, nullable = true),
+    StructField("dstText", SQLDataTypes.VectorType, nullable = true),
+    StructField("srcVenue", SQLDataTypes.VectorType, nullable = true),
+    StructField("dstVenue", SQLDataTypes.VectorType, nullable = true)))
+
+  private def projectNested(df: DataFrame): DataFrame =
+    df.select(
+      F.col("datasetA.vid").cast("long").as("srcVid"),
+      F.col("datasetB.vid").cast("long").as("dstVid"),
+      F.col("datasetA.name").as("name"),
+      F.col("datasetA.authorId").as("srcAuthor"),
+      F.col("datasetB.authorId").as("dstAuthor"),
+      F.col("datasetA.orgVec").as("srcOrg"),
+      F.col("datasetB.orgVec").as("dstOrg"),
+      F.col("datasetA.coauthors").as("srcCoauthors"),
+      F.col("datasetB.coauthors").as("dstCoauthors"),
+      F.col("datasetA.year").cast("int").as("srcYear"),
+      F.col("datasetB.year").cast("int").as("dstYear"),
+      F.col("datasetA.textVec").as("srcText"),
+      F.col("datasetB.textVec").as("dstText"),
+      F.col("datasetA.venueVec").as("srcVenue"),
+      F.col("datasetB.venueVec").as("dstVenue"))
+
+  private def projectSides(df: DataFrame, left: String, right: String): DataFrame = {
+    df.select(
+        F.col(left + "vid").cast("long").as("srcVid"),
+        F.col(right + "vid").cast("long").as("dstVid"),
+        F.col(left + "name").as("name"),
+        F.col(left + "authorId").as("srcAuthor"),
+        F.col(right + "authorId").as("dstAuthor"),
+        F.col(left + "orgVec").as("srcOrg"),
+        F.col(right + "orgVec").as("dstOrg"),
+        F.col(left + "coauthors").as("srcCoauthors"),
+        F.col(right + "coauthors").as("dstCoauthors"),
+        F.col(left + "year").cast("int").as("srcYear"),
+        F.col(right + "year").cast("int").as("dstYear"),
+        F.col(left + "textVec").as("srcText"),
+        F.col(right + "textVec").as("dstText"),
+        F.col(left + "venueVec").as("srcVenue"),
+        F.col(right + "venueVec").as("dstVenue"))
+  }
+
+  private def alias(df: DataFrame, prefix: String): DataFrame =
+    df.select(df.columns.map(column => F.col(column).as(prefix + column)): _*)
+
+  private def featureRow(row: Row, vectorSize: Int): Row = {
+    val name = stringOf(row, "name")
+    val srcAuthor = stringOf(row, "srcAuthor")
+    val dstAuthor = stringOf(row, "dstAuthor")
+    val label = if (srcAuthor.nonEmpty && srcAuthor == dstAuthor) 1.0 else 0.0
+    val features = SimilarityUtil.featureVector(
+      SimilarityUtil.cosine(vectorOf(row, "srcOrg", vectorSize), vectorOf(row, "dstOrg", vectorSize)),
+      SimilarityMath.jaccard(stringsOf(row, "srcCoauthors"), stringsOf(row, "dstCoauthors"), name),
+      SimilarityUtil.cosine(vectorOf(row, "srcText", vectorSize), vectorOf(row, "dstText", vectorSize)),
+      SimilarityMath.computeYearSim(intOf(row, "srcYear"), intOf(row, "dstYear")),
+      SimilarityUtil.cosine(vectorOf(row, "srcVenue", vectorSize), vectorOf(row, "dstVenue", vectorSize)))
+    Row(longOf(row, "srcVid"), longOf(row, "dstVid"), name, label, features)
+  }
+
+  private def verticesFromRdd(
+      ss: SparkSession,
+      vertices: RDD[(org.apache.spark.graphx.VertexId, GraphTypes.VertexAttr)],
+      numPartitions: Int): DataFrame = {
+    val schema = StructType(Seq(
+      StructField("vid", LongType, nullable = false),
+      StructField("paperId", StringType, nullable = true),
+      StructField("authorId", StringType, nullable = true),
+      StructField("name", StringType, nullable = true),
+      StructField("orgVec", SQLDataTypes.VectorType, nullable = true),
+      StructField("coauthors", ArrayType(StringType), nullable = true),
+      StructField("year", IntegerType, nullable = true),
+      StructField("textVec", SQLDataTypes.VectorType, nullable = true),
+      StructField("venueVec", SQLDataTypes.VectorType, nullable = true)))
+    val rows = vertices.map { case (vid, attr) =>
+      Row(vid, attr._1, attr._2, attr._3, attr._4, attr._5, attr._6, attr._7, attr._8)
+    }
+    ss.createDataFrame(rows, schema).repartition(numPartitions, F.col("name"))
+  }
+
+  private def normalizePublications(df: DataFrame): DataFrame = {
+    df.select(
+      coalesceExisting(df, Seq("paperId", "id", "paper_id"), StringType).as("paperId"),
+      coalesceExisting(df, Seq("title"), StringType).as("title"),
+      coalesceExisting(df, Seq("abstract"), StringType).as("abstract"),
+      coalesceExisting(df, Seq("year"), IntegerType).as("year"),
+      coalesceExisting(df, Seq("venue"), StringType).as("venue"),
+      (if (df.columns.contains("authors")) F.col("authors").cast(authorSchema) else emptyAuthors()).as("authors"))
+  }
+
+  private def normalizeAssignments(df: DataFrame): DataFrame = {
+    df.select(
+      coalesceExisting(df, Seq("name", "author_name"), StringType).as("name"),
+      coalesceExisting(df, Seq("authorId", "author_id", "aid"), StringType).as("authorId"),
+      coalesceExisting(df, Seq("paperId", "paper_id", "id"), StringType).as("paperId"))
+      .filter(F.col("name").isNotNull && F.col("paperId").isNotNull)
+  }
+
+  private def coalesceExisting(df: DataFrame, names: Seq[String], dataType: DataType): org.apache.spark.sql.Column = {
+    val present = names.filter(df.columns.contains).map(name => F.col(name).cast(dataType))
+    if (present.isEmpty) F.lit(null).cast(dataType)
+    else if (present.length == 1) present.head
+    else F.coalesce(present: _*)
+  }
+
+  private def emptyAuthors(): org.apache.spark.sql.Column = F.from_json(F.lit("[]"), authorSchema)
+
+  private def zeroUdf(vectorSize: Int) = {
+    val zero = Vectors.zeros(vectorSize)
+    F.udf(() => zero)
+  }
+
+  private def stringOf(row: Row, name: String): String = {
+    val index = row.fieldIndex(name)
+    if (row.isNullAt(index)) "" else String.valueOf(row.get(index))
+  }
+
+  private def intOf(row: Row, name: String): Int = {
+    val index = row.fieldIndex(name)
+    if (row.isNullAt(index)) 0
+    else row.get(index) match {
+      case value: Int => value
+      case value: Long => value.toInt
+      case value: Double => value.toInt
+      case value: java.lang.Number => value.intValue()
+      case other => throw new IllegalArgumentException(s"$name has type ${other.getClass.getName}")
+    }
+  }
+
+  private def longOf(row: Row, name: String): Long = {
+    val index = row.fieldIndex(name)
+    row.get(index) match {
+      case value: Long => value
+      case value: Int => value.toLong
+      case value: java.lang.Number => value.longValue()
+      case other => throw new IllegalArgumentException(s"$name has type ${other.getClass.getName}")
+    }
+  }
+
+  private def stringsOf(row: Row, name: String): Array[String] = {
+    val index = row.fieldIndex(name)
+    if (row.isNullAt(index)) Array.empty
+    else row.get(index) match {
+      case values: Array[String] => values
+      case values: Seq[_] =>
+        val buffer = ArrayBuffer.empty[String]
+        values.foreach { value =>
+          if (value != null) {
+            val text = value.toString
+            if (text.nonEmpty) buffer += text
           }
-        )
-      ))
-    vertexRDD
+        }
+        buffer.toArray
+      case _ => Array.empty
+    }
   }
 
-  def edgeDF2RDD(ss: SparkSession, edgeDF: DataFrame): RDD[Edge[EdgeAttr]] = {
-    val edgeRDD = edgeDF.select("srcId", "dstId", "label", "orgSim", "coauthorSim",
-      "textSim", "yearSim", "venueSim").rdd.map(x =>
-      //srcId,源节点id,类型为Long
-      Edge(
-        x(0) match {
-          case i: Int => i.asInstanceOf[Int].toLong
-          case j: Long => j.asInstanceOf[Long]
-        },
-        //dstId,目的节点id,类型为Long
-        x(1) match {
-          case i: Int => i.asInstanceOf[Int].toLong
-          case j: Long => j.asInstanceOf[Long]
-        },
-        //attributes
-        (
-          //label
-          x(2).asInstanceOf[Double],
-          //orgSim
-          x(3).asInstanceOf[Double],
-          //coauthorSim
-          x(4).asInstanceOf[Double],
-          //textSim
-          x(5).asInstanceOf[Double],
-          //yearSim
-          x(6).asInstanceOf[Double],
-          //venueSim
-          x(7).asInstanceOf[Double]
-        )
-      )
-    )
-    edgeRDD
-  }
-
-  def getVenueDF(ss: SparkSession, venueTextPath: String, w2vModel: Word2VecModel, numPartitions: Int): DataFrame = {
-    //    val schema = StructType(List(
-    //      StructField("venue", StringType, nullable = false),
-    //      StructField("text", StringType, nullable = false)
-    //    ))
-    val df = ss.read.format("json").load(venueTextPath)
-    val venueDF = TrainingUtil.transSentence2Vec(df, "text", "venueVec", model = w2vModel)
-    venueDF
-  }
-
-
-  def main(args: Array[String]): Unit = {
-    //初始化SparkSession
-    val ss: SparkSession = SparkSession.builder()
-      .appName(this.getClass.getName)
-      //若在本地运行需要设置为local
-      .config("spark.executor.memory", "6g")
-      .master("local[*]")
-      .getOrCreate()
-    val word2VecModel = Word2VecModel.load("D:/vmshare/word2vec_100")
-    val pubsJsonPath = "D:/sigir2020/kdd/clean_pubs.json"
-    val pubs = JsonUtil.loadJson(pubsJsonPath)
-    val name = "huibin_xu"
-    val aid2Papers = JsonUtil.loadJson("d:/sigir2020/kdd/name_train_500.json").getJSONObject(name)
-    val venueTextPath = "d:/sigir2020/kdd/clean_venues.json"
-    val venueDF = getVenueDF(ss, venueTextPath, word2VecModel, 1)
-    val graph = DataPreparation.prepareForTraining(ss, pubs, aid2Papers, name, word2VecModel, venueDF, 1)
-    val trainingData = AuthorNetwork.training(ss, graph)
-    print(trainingData.count())
-    ss.close()
+  private def vectorOf(row: Row, name: String, vectorSize: Int): Vector = {
+    val index = row.fieldIndex(name)
+    if (row.isNullAt(index)) Vectors.zeros(vectorSize) else row.getAs[Vector](name)
   }
 }

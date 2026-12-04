@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="680" viewBox="0 0 1220 680" role="img" aria-labelledby="title desc">
+  <title id="title">Name disambiguation architecture</title>
+  <desc id="desc">Pipeline from JSON and Word2Vec through candidate pairs, logistic regression, and positive-edge connected components. Colors distinguish modules.</desc>
+  <rect width="1220" height="680" fill="#ffffff"/>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#4a4a4a"/>
+    </marker>
+  </defs>
+  <style>
+    .box { stroke-width: 1.6; }
+    .label { font-family: Helvetica, Arial, sans-serif; fill: #1f1f1f; }
+    .t { font-size: 13px; font-weight: 700; }
+    .s { font-size: 11px; font-weight: 400; }
+    .leg { font-size: 12px; font-weight: 700; }
+  </style>
+
+  <g id="legend">
+    <rect class="box" x="24" y="16" width="130" height="28" rx="6" fill="#cfe2f3" stroke="#3d85c6"/>
+    <text class="label leg" x="89" y="35" text-anchor="middle">Orchestration</text>
+    <rect class="box" x="166" y="16" width="90" height="28" rx="6" fill="#d9ead3" stroke="#38761d"/>
+    <text class="label leg" x="211" y="35" text-anchor="middle">Ingest</text>
+    <rect class="box" x="268" y="16" width="80" height="28" rx="6" fill="#d9d2e9" stroke="#674ea7"/>
+    <text class="label leg" x="308" y="35" text-anchor="middle">Text</text>
+    <rect class="box" x="360" y="16" width="80" height="28" rx="6" fill="#fff2cc" stroke="#bf9000"/>
+    <text class="label leg" x="400" y="35" text-anchor="middle">Pairs</text>
+    <rect class="box" x="452" y="16" width="90" height="28" rx="6" fill="#fce5cd" stroke="#e69138"/>
+    <text class="label leg" x="497" y="35" text-anchor="middle">Scoring</text>
+    <rect class="box" x="554" y="16" width="110" height="28" rx="6" fill="#f4cccc" stroke="#cc4125"/>
+    <text class="label leg" x="609" y="35" text-anchor="middle">Clustering</text>
+    <rect class="box" x="676" y="16" width="90" height="28" rx="6" fill="#d0e0e3" stroke="#45818e"/>
+    <text class="label leg" x="721" y="35" text-anchor="middle">Output</text>
+  </g>
+
+  <g id="entry">
+    <rect class="box" x="24" y="60" width="280" height="48" rx="8" fill="#cfe2f3" stroke="#3d85c6"/>
+    <text class="label t" x="164" y="80" text-anchor="middle">NameDisambiguation</text>
+    <text class="label s" x="164" y="96" text-anchor="middle">train and disambiguate</text>
+    <rect class="box" x="900" y="60" width="300" height="48" rx="8" fill="#d9d2e9" stroke="#674ea7"/>
+    <text class="label t" x="1050" y="80" text-anchor="middle">TrainingUtil</text>
+    <text class="label s" x="1050" y="96" text-anchor="middle">separate entry, fits Word2Vec</text>
+  </g>
+
+  <g id="inputs">
+    <rect class="box" x="24" y="140" width="180" height="40" rx="8" fill="#d9d2e9" stroke="#674ea7"/>
+    <text class="label t" x="114" y="165" text-anchor="middle">Text corpus</text>
+    <rect class="box" x="360" y="140" width="170" height="40" rx="8" fill="#d9ead3" stroke="#38761d"/>
+    <text class="label t" x="445" y="165" text-anchor="middle">Publications</text>
+    <rect class="box" x="550" y="140" width="170" height="40" rx="8" fill="#d9ead3" stroke="#38761d"/>
+    <text class="label t" x="635" y="165" text-anchor="middle">Assignments</text>
+    <rect class="box" x="900" y="140" width="180" height="40" rx="8" fill="#d9d2e9" stroke="#674ea7"/>
+    <text class="label t" x="990" y="165" text-anchor="middle">Venue text</text>
+  </g>
+
+  <g id="prepare">
+    <rect class="box" x="24" y="214" width="180" height="44" rx="8" fill="#d9d2e9" stroke="#674ea7"/>
+    <text class="label t" x="114" y="241" text-anchor="middle">Word2Vec model</text>
+    <rect class="box" x="455" y="214" width="190" height="48" rx="8" fill="#d9ead3" stroke="#38761d"/>
+    <text class="label t" x="550" y="234" text-anchor="middle">JsonSource</text>
+    <text class="label s" x="550" y="250" text-anchor="middle">Jackson streaming</text>
+    <rect class="box" x="430" y="300" width="230" height="48" rx="8" fill="#d9ead3" stroke="#38761d"/>
+    <text class="label t" x="545" y="320" text-anchor="middle">PaperFilter</text>
+    <text class="label s" x="545" y="336" text-anchor="middle">drop incomplete rows</text>
+    <rect class="box" x="860" y="300" width="240" height="48" rx="8" fill="#d9d2e9" stroke="#674ea7"/>
+    <text class="label t" x="980" y="320" text-anchor="middle">TextFeaturizer</text>
+    <text class="label s" x="980" y="336" text-anchor="middle">org, text, and venue vectors</text>
+  </g>
+
+  <g id="pairs">
+    <rect class="box" x="400" y="386" width="320" height="48" rx="8" fill="#fff2cc" stroke="#bf9000"/>
+    <text class="label t" x="560" y="406" text-anchor="middle">Vertices partitioned by name</text>
+    <text class="label s" x="560" y="422" text-anchor="middle">DataPreparation</text>
+    <polygon class="box" points="565,460 640,500 565,540 490,500" fill="#fff2cc" stroke="#bf9000"/>
+    <text class="label t" x="565" y="504" text-anchor="middle">block size</text>
+    <rect class="box" x="150" y="470" width="200" height="48" rx="8" fill="#fff2cc" stroke="#bf9000"/>
+    <text class="label t" x="250" y="490" text-anchor="middle">All pairs</text>
+    <text class="label s" x="250" y="506" text-anchor="middle">at most max-clique</text>
+    <rect class="box" x="800" y="470" width="230" height="48" rx="8" fill="#fff2cc" stroke="#bf9000"/>
+    <text class="label t" x="915" y="490" text-anchor="middle">LSH</text>
+    <text class="label s" x="915" y="506" text-anchor="middle">org and text, larger names</text>
+  </g>
+
+  <g id="score">
+    <rect class="box" x="20" y="590" width="250" height="56" rx="8" fill="#fce5cd" stroke="#e69138"/>
+    <text class="label t" x="145" y="613" text-anchor="middle">Five features</text>
+    <text class="label s" x="145" y="630" text-anchor="middle">SimilarityUtil</text>
+    <rect class="box" x="300" y="590" width="240" height="56" rx="8" fill="#fce5cd" stroke="#e69138"/>
+    <text class="label t" x="420" y="613" text-anchor="middle">Logistic regression</text>
+    <text class="label s" x="420" y="630" text-anchor="middle">TrainingUtil.trainLR</text>
+    <rect class="box" x="570" y="590" width="280" height="56" rx="8" fill="#f4cccc" stroke="#cc4125"/>
+    <text class="label t" x="710" y="613" text-anchor="middle">AuthorNetwork</text>
+    <text class="label s" x="710" y="630" text-anchor="middle">positive edges, components</text>
+    <rect class="box" x="880" y="590" width="300" height="56" rx="8" fill="#d0e0e3" stroke="#45818e"/>
+    <text class="label t" x="1030" y="613" text-anchor="middle">Parquet and pairwise F1</text>
+    <text class="label s" x="1030" y="630" text-anchor="middle">AnalysisUtil</text>
+  </g>
+
+  <g id="arrows" fill="none" stroke="#4a4a4a" stroke-width="1.4" marker-end="url(#arrow)">
+    <path d="M114 180 V214"/>
+    <path d="M445 180 C445 198 520 198 520 214"/>
+    <path d="M635 180 C635 198 580 198 580 214"/>
+    <path d="M990 180 V300"/>
+    <path d="M204 236 V280 H980 V300"/>
+    <path d="M550 262 V300"/>
+    <path d="M660 324 H860"/>
+    <path d="M980 348 V370 H720 V386"/>
+    <path d="M560 434 V460"/>
+    <path d="M490 494 H350"/>
+    <path d="M640 494 H800"/>
+    <path d="M250 518 V548 H80 V590"/>
+    <path d="M915 518 V568 H200 V590"/>
+    <path d="M270 618 H300"/>
+    <path d="M540 618 H570"/>
+    <path d="M850 618 H880"/>
+  </g>
+  <text class="label s" x="400" y="492" text-anchor="middle">≤ max-clique</text>
+  <text class="label s" x="720" y="492" text-anchor="middle">larger</text>
+</svg>
