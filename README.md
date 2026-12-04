@@ -4,79 +4,11 @@ Supervised author-name disambiguation on Spark 3. Papers that share a name becom
 
 ## Architecture
 
-Two entry points share the tokenizer and the similarity functions. `TrainingUtil` only fits Word2Vec. `NameDisambiguation` loads that model and runs training, disambiguation, or both. Spark and Hadoop stay on the cluster classpath.
+Colors mark modules. The figure is a vector SVG. The editable draw.io source is [`docs/architecture.drawio`](docs/architecture.drawio).
 
-```mermaid
-flowchart LR
-  subgraph entry [Entry points]
-    main[NameDisambiguation]
-    w2vMain[TrainingUtil]
-  end
+![Name disambiguation architecture](docs/architecture.svg)
 
-  subgraph prep [Preparation]
-    json[JsonSource and JsonUtil]
-    data[DataPreparation]
-    text[TextFeaturizer]
-  end
-
-  subgraph score [Scoring]
-    sim[SimilarityUtil]
-    math[SimilarityMath]
-    train[TrainingUtil.trainLR]
-  end
-
-  subgraph cluster [Clustering]
-    graph[AuthorNetwork]
-    eval[AnalysisUtil]
-  end
-
-  main --> data
-  main --> train
-  main --> graph
-  w2vMain --> text
-  data --> json
-  data --> text
-  data --> sim
-  sim --> math
-  train --> text
-  graph --> eval
-```
-
-`train` and `disambiguate` use the same vertex and pair stages. The classifier is saved between them when `--mode all`.
-
-```mermaid
-flowchart TB
-  pubs[Publications JSON]
-  assign[Name to paper assignments]
-  venues[Venue text]
-  corpus[Text corpus]
-
-  pubs --> load[Spark JSON reader]
-  assign --> load
-  load --> filter[Drop rows missing title year venue or org]
-  venues --> encode[Word2Vec encode]
-  corpus --> w2v[Fit Word2Vec]
-  w2v --> encode
-  filter --> encode
-
-  encode --> vertices[Vertices partitioned by name]
-  vertices --> choose{Papers in the name}
-  choose -->|"at most max-clique"| clique[All unordered pairs]
-  choose -->|more papers| lsh[LSH on org and text vectors]
-  clique --> features[Five features: org coauthor text year venue]
-  lsh --> features
-
-  features --> split[Fit slice validation fold holdout]
-  split --> model[Logistic regression]
-  model --> predict[Score pairs]
-  features --> predict
-  predict --> positive[Edges at or above threshold]
-  positive --> cc[Connected components]
-  vertices --> tables[Parquet vertices edges clusters]
-  positive --> tables
-  cc --> tables
-  tables --> f1[Pairwise F1 from the contingency table]
-```
+`NameDisambiguation` runs training and disambiguation. `TrainingUtil` is a separate entry that only fits Word2Vec. The same vertex and pair stages feed both the classifier and later scoring. When `--mode all` is set, the saved model is what disambiguation loads.
 
 ## Algorithm
 
